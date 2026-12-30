@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   build-ios:
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -76,6 +76,9 @@ jobs:
           cp "$APP/S2Arm" dist-ios/S2Arm
           cp -R "$APP/Frameworks/NS2Pro.framework" dist-ios/Frameworks/NS2Pro.framework
           cp "$APP/Info.plist" dist-ios/Info.plist
+          if [ -d "$APP/S2ArmShellUI_ShellUI.bundle" ]; then
+            cp -R "$APP/S2ArmShellUI_ShellUI.bundle" dist-ios/S2ArmShellUI_ShellUI.bundle
+          fi
           shasum -a 256 dist-ios/S2Arm dist-ios/Frameworks/NS2Pro.framework/NS2Pro > dist-ios/SHA256SUMS.txt
           cat dist-ios/SHA256SUMS.txt
 
