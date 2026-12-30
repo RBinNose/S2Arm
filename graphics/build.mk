@@ -53,7 +53,7 @@ NVN_IOS_A := build/nvn$(APPLE_GFX_OUT)/ios/libnvn.a
 IOS_LIBS += $(NVN_IOS_A) -framework ImageIO -framework UniformTypeIdentifiers -framework VideoToolbox -framework CoreMedia -framework CoreVideo
 ios: $(NVN_IOS_A)
 $(NVN_IOS_A): FORCE
-	$(MAKE) -C graphics/nvn ios ios-helpers $(APPLE_GFX_ARGS) $(if $(APPLE_GFX_OUT),OUT=$(abspath build/nvn$(APPLE_GFX_OUT)))   # ios-helpers：内部辅助着色器离线库，pack/shell_build.sh 拷进 App
+	$(MAKE) -C graphics/nvn ios $(if $(filter arm64,$(shell uname -m)),ios-helpers) $(APPLE_GFX_ARGS) $(if $(APPLE_GFX_OUT),OUT=$(abspath build/nvn$(APPLE_GFX_OUT)))   # ios-helpers：内部辅助着色器离线库，pack/shell_build.sh 拷进 App（需 arm64 宿主链 mac/libnvn.a）
 GLX_IOS_A := build/nvn$(APPLE_GFX_OUT)/ios/libglx.a
 IOS_LIBS += $(GLX_IOS_A)
 ios: $(GLX_IOS_A)

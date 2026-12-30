@@ -628,6 +628,22 @@ static _Atomic uint32_t g_ble_raw_buttons;   // NS2 Pro 最近一笔原始按键
 static _Atomic uint32_t g_ble_p2_raw_buttons;
 uint32_t s2a_ios_ble_raw_buttons(int *ready) { *ready = atomic_load(&g_ble_ready) && atomic_load(&g_adapter_enabled); return *ready ? atomic_load(&g_ble_raw_buttons) : 0; }
 uint32_t s2a_ios_ble_p2_raw_buttons(int *ready) { *ready = atomic_load(&g_ble_p2_ready) && atomic_load(&g_adapter_enabled); return *ready ? atomic_load(&g_ble_p2_raw_buttons) : 0; }
+// 单只 Joy-Con 2 按游戏这一格的样式决定原样竖握还是转横握（协议同 macos/ns2_controller.c s2a_mac_ns2_shape）
+static uint32_t ble_shape_single(const ns2_api *api, int slot, ns2_kind kind, ns2_state *s) {
+    if (kind != NS2_KIND_JOYCON_L && kind != NS2_KIND_JOYCON_R) return (uint32_t)s->buttons;
+    int style = (slot >= 0 && slot < S2A_IOS_MAX_PADS) ? atomic_load(&g_slot_game[slot]) : 0;
+    int raw = (kind == NS2_KIND_JOYCON_L && (style == (1 << 3) || style == (1 << 2))) ||
+              (kind == NS2_KIND_JOYCON_R && (style == (1 << 4) || style == (1 << 2)));
+    if (!raw) {
+        if (api && api->joycon_raw_to_sideways) api->joycon_raw_to_sideways(kind, s);
+        return (uint32_t)s->buttons;
+    }
+    int left = kind == NS2_KIND_JOYCON_L;
+    uint32_t side = ((s->buttons >> NS2_BUTTON_SL) & 1u ? (left ? (1u << 24) : (1u << 26)) : 0u) |
+                    ((s->buttons >> NS2_BUTTON_SR) & 1u ? (left ? (1u << 25) : (1u << 27)) : 0u);
+    uint64_t base = s->buttons & ~((1ull << NS2_BUTTON_SL) | (1ull << NS2_BUTTON_SR));
+    return (uint32_t)base | side;
+}
 static void ble_p2_input(int player, ns2_kind kind, const ns2_state *state, void *context) {
     if (player != 1) return;
     uint64_t session = (uintptr_t)context;
@@ -639,12 +655,14 @@ static void ble_p2_input(int player, ns2_kind kind, const ns2_state *state, void
             int wasReady = atomic_exchange(&g_ble_p2_ready, 1);
             int wasKind = atomic_exchange(&g_ble_p2_kind, (int)kind);
             if (!wasReady || wasKind != (int)kind) replan = YES;
-            int32_t axes[4] = { state->lx, state->ly, state->rx, state->ry };
+            ns2_state shaped = *state;
             int slot = atomic_load(&g_ble_p2_slot);
-            if (slot == 0) ble_p1_publish((uint32_t)state->buttons, axes);
+            uint32_t buttons = ble_shape_single(atomic_load(&g_ns2), slot, kind, &shaped);
+            int32_t axes[4] = { shaped.lx, shaped.ly, shaped.rx, shaped.ry };
+            if (slot == 0) ble_p1_publish(buttons, axes);
             else if (slot > 0 && atomic_load(&g_slots_active)) {
                 for (int i = 0; i < 4; i++) atomic_store(&g_slot_sticks[slot][i], axes[i]);
-                atomic_store(&g_slot_buttons[slot], (uint32_t)state->buttons & S2A_PAD_KEYS);
+                atomic_store(&g_slot_buttons[slot], buttons & S2A_PAD_KEYS);
             }
         } else {
             atomic_store(&g_ble_p2_raw_buttons, 0);
@@ -665,12 +683,16 @@ static void ble_input(const ns2_state *state, void *context) {
     atomic_store(&g_ble_raw_buttons, (uint32_t)state->buttons);
     pthread_mutex_lock(&g_feedback_mu);
     if (atomic_load(&g_adapter_enabled) && (uintptr_t)context == atomic_load(&g_session) && atomic_load(&g_ble_ready)) {
-        int32_t axes[4] = { state->lx, state->ly, state->rx, state->ry };
+        ns2_state shaped = *state;
         int slot = atomic_load(&g_ble_slot);
-        if (slot == 0) ble_p1_publish((uint32_t)state->buttons, axes);
+        const ns2_api *api = atomic_load(&g_ns2);
+        ns2_kind kind = api ? api->get_output_kind() : NS2_KIND_NONE;
+        uint32_t buttons = ble_shape_single(api, slot, kind, &shaped);
+        int32_t axes[4] = { shaped.lx, shaped.ly, shaped.rx, shaped.ry };
+        if (slot == 0) ble_p1_publish(buttons, axes);
         else if (slot > 0 && atomic_load(&g_slots_active)) {   // 玩家 2–4：同系统手柄槽（Home 扩展位只给玩家 1 开菜单用，publishSlot 同）
             for (int i = 0; i < 4; i++) atomic_store(&g_slot_sticks[slot][i], axes[i]);
-            atomic_store(&g_slot_buttons[slot], (uint32_t)state->buttons & S2A_PAD_KEYS);
+            atomic_store(&g_slot_buttons[slot], buttons & S2A_PAD_KEYS);
         }   // -1：刚连上还没分槽，丢这一帧（分槽在主线程 bleStatus → selectSystem）
     }
     pthread_mutex_unlock(&g_feedback_mu);
@@ -1192,6 +1214,7 @@ static void log_controllers(int why) {   // why：0 启动时、1 连接通知�
     uint64_t session = atomic_fetch_add(&g_session, 1) + 1;
     pthread_mutex_unlock(&g_feedback_mu);
     api->set_player_callback(ble_p2_input);
+    api->set_joycon_raw(1);
     api->set_joycon_split([NSUserDefaults.standardUserDefaults boolForKey:@"S2ANS2JoyConSplit"] ? 1 : 0);
     _bleStarted = api->start_with_motion(ble_input, ble_status, ble_motion, (void *)(uintptr_t)session) != 0;
     if (_bleStarted) {

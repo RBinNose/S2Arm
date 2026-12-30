@@ -29,6 +29,8 @@ const ns2_api *ns2_module_api(void) {
         .get_output_kind = ns2_get_output_kind,
         .get_motion_left = ns2_get_motion_left,
         .get_partner_motion = ns2_get_partner_motion,
+        .set_joycon_raw = ns2_set_joycon_raw,
+        .joycon_raw_to_sideways = ns2_joycon_raw_to_sideways,
     };
     return &api;
 }

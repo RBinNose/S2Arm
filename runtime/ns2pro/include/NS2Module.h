@@ -30,6 +30,8 @@ typedef struct ns2_api {
     ns2_kind (*get_output_kind)(void);
     void (*get_motion_left)(ns2_motion *);
     void (*get_partner_motion)(ns2_motion *);
+    void (*set_joycon_raw)(int);
+    void (*joycon_raw_to_sideways)(ns2_kind, ns2_state *);
 } ns2_api;
 
 // Load this symbol only after the app's explicit NS2 setting is enabled.
