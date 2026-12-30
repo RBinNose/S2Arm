@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   build-ios:
-    runs-on: xcode-27
+    runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -32,9 +32,9 @@ jobs:
         with:
           global-json-file: compat/tree/global.json
 
-      - name: Install build tools (bash, meson, ninja, nasm, pkg-config) and Python deps
+      - name: Install build tools (bash, make, meson, ninja, nasm, pkg-config) and Python deps
         run: |
-          brew install bash meson ninja nasm pkg-config
+          brew install bash make meson ninja nasm pkg-config
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
           echo "$pythonLocation/bin" >> "$GITHUB_PATH"
           python3 -m pip install -r tools/rewriter-requirements.txt -r pack/fonts/requirements.txt
@@ -47,7 +47,7 @@ jobs:
           bash compat/fetch_base.sh
 
       - name: Run NS2Pro unit tests
-        run: make native-test-ns2pro
+        run: gmake native-test-ns2pro
 
       - name: Build iOS S2Arm.app and NS2Pro.framework
         env:
@@ -56,7 +56,7 @@ jobs:
           set -euo pipefail
           HC=$(git rev-parse HEAD)
           JOBS=$(sysctl -n hw.ncpu)
-          make -j"$JOBS" ios \
+          gmake -j"$JOBS" ios \
             S2A_APPLE_OS=ios \
             S2A_CS=1 \
             S2A_SHELLUI=1 \
