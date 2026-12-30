@@ -119,6 +119,7 @@ static _Atomic int joyconRaw;
 //   splitDefault 是面板设定（ns2_set_joycon_split）；splitNow 是这一对现在的样子：拼着时任一只同按自己的 SL + SR 就拆开（同真机横握各拿一只），
 //   一对拆散（任一只断开）后回到面板设定
 static _Atomic int splitDefault, splitNow;
+static _Atomic int autoSplitEnabled = 1;
 // 分配玩家（#520 E）：开着时每条链路的登记手势一变就报（assignCallback）；firstLink = 拆开时哪条链路是玩家 1（分配顺序）
 static _Atomic int assignMode, firstLink;
 static ns2_assign_callback assignCallback;
@@ -885,7 +886,7 @@ static NS2Bridge *bridge;
         ns2_state mine = state, other = linkShared[slot ^ 1].last;
         int side = ns2_decode_side_buttons(data.bytes, data.length);
         // 拼着时同按这一只的 SL + SR：拆成各一位玩家（同真机：横握各拿一只时按 SL + SR 登记）
-        BOOL splitting = paired && playerCallback && !atomic_load(&assignMode) && ns2_joycon_split_wanted(kind, side);   // 分配中 SL + SR 是登记，完成时再照分配拆   // 没人收玩家 2（iPhone / iPad）就不拆，免得第二只没处去
+        BOOL splitting = paired && playerCallback && atomic_load(&autoSplitEnabled) && !atomic_load(&assignMode) && ns2_joycon_split_wanted(kind, side);   // 分配中 SL + SR 是登记，完成时再照分配拆   // 没人收玩家 2（iPhone / iPad）就不拆，免得第二只没处去
         if (splitting) { atomic_store(&splitNow, 1); paired = NO; }
         BOOL split = split_locked();
         pthread_mutex_unlock(&stateMu);
@@ -1596,6 +1597,7 @@ void ns2_set_joycon_split(int split) {
     pthread_mutex_unlock(&stateMu);
     if (was && !now) { emit_player_gone(); emit_state((ns2_state){0}); }
 }
+void ns2_set_auto_split(int enabled) { atomic_store(&autoSplitEnabled, enabled ? 1 : 0); }
 int ns2_get_joycon_split(void) {
     pthread_mutex_lock(&stateMu);
     int split = split_locked();
@@ -1658,11 +1660,12 @@ void ns2_set_joycon_raw(int raw) { atomic_store(&joyconRaw, raw ? 1 : 0); }
 void ns2_set_motion_enabled(int enabled) {
     pthread_mutex_lock(&stateMu);
     BOOL next = enabled && !terminal;
-    if (motionRequested != next) {
+    BOOL changed = (motionRequested != next);
+    if (changed) {
         motionRequested = next;
         memset(&latestMotion, 0, sizeof latestMotion); memset(&latestMotionLeft, 0, sizeof latestMotionLeft); memset(latestMouse, 0, sizeof latestMouse);
-        if (mailboxWake) dispatch_source_merge_data(mailboxWake, 1);
     }
+    if ((changed || next) && mailboxWake) dispatch_source_merge_data(mailboxWake, 1);
     pthread_mutex_unlock(&stateMu);
 }
 void ns2_set_active(int enabled) {

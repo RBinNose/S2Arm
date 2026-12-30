@@ -41,6 +41,15 @@ uint64_t s2a_phone_rumble_session(void); int s2a_phone_rumble_supported(void); v
 @end
 static S2AController *g_controller;
 static NSString *const adapterPreference = @"S2ANS2ProAdapterEnabled";
+enum { S2A_NS2_MODE_PRO = 0, S2A_NS2_MODE_SPLIT = 1, S2A_NS2_MODE_PAIR = 2 };
+static int ns2_pref_mode(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSString *m = [d stringForKey:@"S2ANS2Mode"];
+    if ([m isEqualToString:@"pro"]) return S2A_NS2_MODE_PRO;
+    if ([m isEqualToString:@"split"]) return S2A_NS2_MODE_SPLIT;
+    if ([m isEqualToString:@"pair"]) return S2A_NS2_MODE_PAIR;
+    return [d boolForKey:@"S2ANS2JoyConSplit"] ? S2A_NS2_MODE_SPLIT : S2A_NS2_MODE_PAIR;
+}
 static _Atomic int g_adapter_enabled;
 // Objective-C 模块首次启用后保留到进程结束；默认关闭的冷启动不加载镜像。
 static _Atomic(const ns2_api *) g_ns2;
@@ -63,6 +72,27 @@ static _Atomic int g_ble_foreground;
 static _Atomic int g_motion_requested;
 static _Atomic int g_phone_motion_wanted;   // 游戏要六轴（不论有没有外接手柄）
 static pthread_mutex_t g_motion_mu = PTHREAD_MUTEX_INITIALIZER;
+static void sync_ble_motion_locked(void) {   // 调用方持 g_motion_mu，绝不持 g_feedback_mu
+    int want = atomic_load(&g_phone_motion_wanted) && atomic_load(&g_adapter_enabled);
+    atomic_store(&g_motion_requested, want);
+    const ns2_api *api = atomic_load(&g_ns2);
+    if (api) api->set_motion_enabled(want);
+}
+NSString *s2a_ios_ble_slot_name(int idx) {
+    if (idx == 0) {
+        const ns2_api *api = atomic_load(&g_ns2);
+        ns2_kind k = (api && atomic_load(&g_ble_ready)) ? api->get_output_kind() : NS2_KIND_NONE;
+        if (k == NS2_KIND_PRO) return @"Switch 2 Pro";
+        if (k == NS2_KIND_JOYCON_L) return @"Joy-Con 2 (左)";
+        if (k == NS2_KIND_JOYCON_R) return @"Joy-Con 2 (右)";
+        if (k == NS2_KIND_JOYCON_PAIR) return @"Joy-Con 2 (双持)";
+        return @"Joy-Con 2 (1)";
+    }
+    ns2_kind k = (ns2_kind)atomic_load(&g_ble_p2_kind);
+    if (k == NS2_KIND_JOYCON_L) return @"Joy-Con 2 (左)";
+    if (k == NS2_KIND_JOYCON_R) return @"Joy-Con 2 (右)";
+    return @"Joy-Con 2 (2)";
+}
 
 // ---------- 玩家 1 的六轴来源仲裁（系统手柄 / NS2 Pro / 手机）----------
 // 11-15 维护者改：有体感的手柄优先（ios/slot_feedback.m 的 GCMotion 回调 / NS2 Pro），不再看触屏在不在操作——「谁接着手柄还用触屏玩」；
@@ -714,6 +744,11 @@ static void ble_status(ns2_status status, const char *message, void *context) {
         ble_p2_slot_set_locked(-1);
     }
     pthread_mutex_unlock(&g_feedback_mu);
+    if (ready) {
+        pthread_mutex_lock(&g_motion_mu);
+        sync_ble_motion_locked();
+        pthread_mutex_unlock(&g_motion_mu);
+    }
     pad_selection_check();
     NSString *text = [NSString stringWithUTF8String:message ?: ""];
     BOOL replan = ready != was || status == NS2_STATUS_READY;
@@ -739,10 +774,12 @@ static void log_controllers(int why);   // 下面 systemChanged 旁：GameContro
     const void *_slotArrived[9]; int _slotArrivedN;   // 仅 inputQueue：玩家 1 那只消失、复查还没定的期间新接上的手柄（#2244）
     GCController *_slotOwner[S2A_IOS_MAX_PADS];
     NSString *_rememberedIdentifier;
+    int _ns2Mode;
     BOOL _adapterEnabled, _foreground, _bleStarted, _bleBusy, _bleWanted, _blePaused, _bleResuming;
 }
 - (instancetype)initWithRoot:(UIView *)root touchEnabled:(void (^)(BOOL))callback {
     if (!(self = [super init])) return nil;
+    _ns2Mode = -1;
     _touchEnabled = [callback copy];
     _root = root;
     _inputQueue = dispatch_queue_create("s2arm.controller.input", DISPATCH_QUEUE_SERIAL);
@@ -801,6 +838,9 @@ static void log_controllers(int why);   // 下面 systemChanged 旁：GameContro
     atomic_store(&g_adapter_enabled, enabled);
     pthread_mutex_unlock(&g_feedback_mu);
     if (enabled) {
+        pthread_mutex_lock(&g_motion_mu);
+        sync_ble_motion_locked();
+        pthread_mutex_unlock(&g_motion_mu);
         [self createConnectionButton];
     } else {
         [self stopBLE:"adapter disabled in Settings"];
@@ -828,11 +868,28 @@ static void pad_face_sync(void) {
         phone_refresh_availability();
         BOOL previous = self->_adapterEnabled;
         [self reloadAdapterPreference];
+        int mode = ns2_pref_mode();
+        BOOL modeChanged = (self->_ns2Mode != mode);
+        self->_ns2Mode = mode;
         if (self->_adapterEnabled) {
             const ns2_api *api = atomic_load(&g_ns2);
-            if (api) api->set_joycon_split([NSUserDefaults.standardUserDefaults boolForKey:@"S2ANS2JoyConSplit"] ? 1 : 0);
+            if (api) {
+                api->set_auto_split(0);
+                api->set_joycon_split(mode == S2A_NS2_MODE_SPLIT ? 1 : 0);
+            }
+            if (modeChanged && mode != S2A_NS2_MODE_SPLIT) {
+                pthread_mutex_lock(&g_feedback_mu);
+                atomic_store(&g_ble_p2_ready, 0);
+                atomic_store(&g_ble_p2_kind, NS2_KIND_NONE);
+                atomic_store(&g_ble_p2_raw_buttons, 0);
+                ble_p2_slot_set_locked(-1);
+                pthread_mutex_unlock(&g_feedback_mu);
+            }
         }
-        if (previous == self->_adapterEnabled) return;
+        if (previous == self->_adapterEnabled) {
+            if (modeChanged) [self selectSystem];
+            return;
+        }
         if (self->_adapterEnabled) [self reloadRecord];
         [self selectSystem];
         // 玩家刚打开适配（设置页或齿轮菜单）：直接开始连接，不用再点一次连接按钮；记得手柄就直连它，否则扫描配对广播
@@ -1011,10 +1068,13 @@ static void pad_face_sync(void) {
     const ns2_api *ns2Api = atomic_load(&g_ns2);
     ns2_kind bleKind = (ns2Api && atomic_load(&g_ble_ready)) ? ns2Api->get_output_kind() : NS2_KIND_NONE;
     ns2_kind bleP2Kind = atomic_load(&g_ble_p2_ready) ? (ns2_kind)atomic_load(&g_ble_p2_kind) : NS2_KIND_NONE;
+    int ns2Mode = ns2_pref_mode();
     for (int i = 0; i < S2A_IOS_MAX_PADS; i++) {   // 每格实体样式（#2244 + Joy-Con 2）：双 Joy-Con = 4、单只左 = 8、单只右 = 16
         GCController *c = _slotOwner[i]; int phys = c ? s2a_pad_slot_phys(c.productCategory, c.extendedGamepad != nil) : 0;
         if (!c && _slotId[i] == &g_ble_slot_tag) {
-            phys = bleKind == NS2_KIND_JOYCON_PAIR ? (1 << 2) : bleKind == NS2_KIND_JOYCON_L ? (1 << 3) : bleKind == NS2_KIND_JOYCON_R ? (1 << 4) : 0;
+            if (ns2Mode == S2A_NS2_MODE_PRO) phys = 0;
+            else if (ns2Mode == S2A_NS2_MODE_SPLIT) phys = bleKind == NS2_KIND_JOYCON_L ? (1 << 3) : bleKind == NS2_KIND_JOYCON_R ? (1 << 4) : 0;
+            else phys = bleKind == NS2_KIND_JOYCON_PAIR ? (1 << 2) : bleKind == NS2_KIND_JOYCON_L ? (1 << 3) : bleKind == NS2_KIND_JOYCON_R ? (1 << 4) : 0;
         } else if (!c && _slotId[i] == &g_ble_p2_slot_tag) {
             phys = bleP2Kind == NS2_KIND_JOYCON_L ? (1 << 3) : bleP2Kind == NS2_KIND_JOYCON_R ? (1 << 4) : 0;
         }
@@ -1209,17 +1269,28 @@ static void log_controllers(int why) {   // why：0 启动时、1 连接通知�
     if (!_adapterEnabled || !_foreground) return;
     if (![self loadModule]) { [self setTitle:S2AL(@"controller.moduleFailed") hint:S2AL(@"controller.moduleFailed.hint")]; return; }
     const ns2_api *api = atomic_load(&g_ns2);
-    if (_bleStarted) { if (api->rescan()) _bleBusy = YES; return; }
+    int mode = ns2_pref_mode();
+    _ns2Mode = mode;
+    if (_bleStarted) {
+        api->set_auto_split(0);
+        api->set_joycon_split(mode == S2A_NS2_MODE_SPLIT ? 1 : 0);
+        pthread_mutex_lock(&g_motion_mu);
+        sync_ble_motion_locked();
+        pthread_mutex_unlock(&g_motion_mu);
+        if (api->rescan()) _bleBusy = YES;
+        return;
+    }
     pthread_mutex_lock(&g_feedback_mu);
     uint64_t session = atomic_fetch_add(&g_session, 1) + 1;
     pthread_mutex_unlock(&g_feedback_mu);
     api->set_player_callback(ble_p2_input);
     api->set_joycon_raw(1);
-    api->set_joycon_split([NSUserDefaults.standardUserDefaults boolForKey:@"S2ANS2JoyConSplit"] ? 1 : 0);
+    api->set_auto_split(0);
+    api->set_joycon_split(mode == S2A_NS2_MODE_SPLIT ? 1 : 0);
     _bleStarted = api->start_with_motion(ble_input, ble_status, ble_motion, (void *)(uintptr_t)session) != 0;
     if (_bleStarted) {
         pthread_mutex_lock(&g_motion_mu);
-        api->set_motion_enabled(atomic_load(&g_motion_requested));
+        sync_ble_motion_locked();
         pthread_mutex_unlock(&g_motion_mu);
     }
     _bleBusy = _bleStarted;
@@ -1650,10 +1721,8 @@ __attribute__((visibility("default"), used)) void s2a_pad_set_motion_enabled(int
     int want = !!enabled;
     atomic_store(&g_phone_motion_wanted, want);
     s2a_ios_slot_feedback_motion_wanted(want);   // 玩家 1–4 的手柄传感器跟着开关
-    enabled = want && atomic_load(&g_adapter_enabled);
-    const ns2_api *api = atomic_load(&g_ns2);
-    if (atomic_exchange(&g_motion_requested, enabled) != enabled && api && atomic_load(&g_adapter_enabled)) api->set_motion_enabled(enabled);
-    int ns2 = enabled && ble_is_p1();
+    sync_ble_motion_locked();
+    int ns2 = atomic_load(&g_motion_requested) && ble_is_p1();
     pthread_mutex_unlock(&g_motion_mu);
     if (!want) {
         // 游戏不要六轴：来源归零、手机传感器关掉（手柄侧传感器由 s2a_ios_slot_feedback_motion_wanted 停）
@@ -1778,20 +1847,33 @@ __attribute__((visibility("default"), used)) int s2a_pad_read_motion_pair(s2a_pa
     if (!out) return 0;
     out[0] = out[1] = (s2a_pad_motion){0};
     s2a_pad_motion primary = {0};
-    if (!s2a_pad_read_motion(&primary)) return 0;
-    if (g_motion_src == S2A_MOTION_NS2 && atomic_load(&g_ble_ready) && atomic_load(&g_ble_slot) == 0 && !atomic_load(&g_ble_p2_ready)) {
-        ns2_motion left = {0};
+    int hasPrimary = s2a_pad_read_motion(&primary);
+    if ((g_motion_src == S2A_MOTION_NS2 || !hasPrimary) && atomic_load(&g_phone_motion_wanted) &&
+        atomic_load(&g_adapter_enabled) && atomic_load(&g_ble_ready) && atomic_load(&g_ble_slot) == 0 &&
+        !atomic_load(&g_ble_p2_ready) && ns2_pref_mode() == S2A_NS2_MODE_PAIR) {
+        ns2_motion left = {0}, right = {0};
         pthread_mutex_lock(&g_motion_mu);
         const ns2_api *api = atomic_load(&g_ns2);
-        if (api && atomic_load(&g_adapter_enabled) && atomic_load(&g_motion_requested) && api->get_output_kind() == NS2_KIND_JOYCON_PAIR)
+        if (api && atomic_load(&g_motion_requested) && api->get_output_kind() == NS2_KIND_JOYCON_PAIR) {
+            api->get_motion(&right);
             api->get_motion_left(&left);
+        }
         pthread_mutex_unlock(&g_motion_mu);
-        if (left.known) {
+        if (left.known && right.known) {
             out[0] = (s2a_pad_motion){left.host_timestamp_us, left.acceleration_x, left.acceleration_y, left.acceleration_z, left.gyro_x, left.gyro_y, left.gyro_z};
-            out[1] = primary;
+            out[1] = (s2a_pad_motion){right.host_timestamp_us, right.acceleration_x, right.acceleration_y, right.acceleration_z, right.gyro_x, right.gyro_y, right.gyro_z};
             return 2;
         }
+        if (left.known) {
+            out[0] = (s2a_pad_motion){left.host_timestamp_us, left.acceleration_x, left.acceleration_y, left.acceleration_z, left.gyro_x, left.gyro_y, left.gyro_z};
+            return 1;
+        }
+        if (right.known) {
+            out[0] = (s2a_pad_motion){right.host_timestamp_us, right.acceleration_x, right.acceleration_y, right.acceleration_z, right.gyro_x, right.gyro_y, right.gyro_z};
+            return 1;
+        }
     }
+    if (!hasPrimary) return 0;
     out[0] = primary;
     return 1;
 }

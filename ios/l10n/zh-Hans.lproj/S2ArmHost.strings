@@ -261,7 +261,7 @@
 "vpad.menu.hud" = "性能浮层";
 "vpad.menu.hud.note" = "右上角显示帧率和内存";
 "vpad.menu.manageLayouts" = "导入 / 导出 / 另存布局…";
-"vpad.menu.ns2pro" = "启用 Switch 2 Pro 手柄";
+"vpad.menu.ns2pro" = "连接 Joy-Con 2";
 "vpad.menu.pad" = "手柄与体感";
 "vpad.menu.rumble" = "震动";
 "vpad.menu.volume" = "声音";
@@ -364,7 +364,7 @@
 "common.restartLater" = "稍后自行重启";
 "common.restartNow" = "立刻重启";
 "controller.allowBluetooth" = "在设置中允许蓝牙";
-"controller.connect" = "连接 Switch 2 Pro";
+"controller.connect" = "连接 Joy-Con 2";
 "controller.connect.hint" = "长按手柄顶部 SYNC 键，直到玩家灯循环闪烁";
 "controller.connectFailed" = "连接失败，轻点重试";
 "controller.connectFailed.hint" = "再次查找 Switch 2 Pro";
@@ -372,7 +372,7 @@
 "controller.connecting.hint" = "长按手柄顶部 SYNC 键，直到玩家灯循环闪烁。轻点可停止连接";
 "controller.moduleFailed" = "适配模块加载失败";
 "controller.moduleFailed.hint" = "请重新安装 App 后重试";
-"controller.reconnect" = "重新连接 Switch 2 Pro";
+"controller.reconnect" = "重新连接 Joy-Con 2";
 "controller.resuming" = "正在恢复手柄，轻点取消";
 "controller.resuming.hint" = "正在恢复已连接手柄的输入；轻点可停止连接";
 "controller.scanning" = "正在查找，轻点取消";
@@ -808,7 +808,7 @@
 "assign.waiting" = "在手柄上按任意键";
 "assign.restart" = "重新开始";
 "assign.automatic" = "恢复自动（按连接顺序）";
-"assign.ns2pro" = "Switch 2 Pro 手柄";
+"assign.ns2pro" = "Joy-Con 2";
 "assign.saveFailed" = "没能保存分配结果，请再试一次。";
 "assign.ok" = "好";
 

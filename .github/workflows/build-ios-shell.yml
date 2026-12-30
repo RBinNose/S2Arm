@@ -88,6 +88,10 @@ jobs:
           if [ -d "$APP/S2ArmShellUI_ShellUI.bundle" ]; then
             cp -R "$APP/S2ArmShellUI_ShellUI.bundle" dist-ios/S2ArmShellUI_ShellUI.bundle
           fi
+          if [ -f "$APP/zh-Hans.lproj/S2ArmHost.strings" ]; then
+            mkdir -p dist-ios/zh-Hans.lproj
+            cp "$APP/zh-Hans.lproj/S2ArmHost.strings" dist-ios/zh-Hans.lproj/S2ArmHost.strings
+          fi
           shasum -a 256 dist-ios/S2Arm dist-ios/Frameworks/NS2Pro.framework/NS2Pro > dist-ios/SHA256SUMS.txt
           cat dist-ios/SHA256SUMS.txt
 

@@ -15,6 +15,7 @@
 NSString *s2a_ios_pad_order_path(void);           // controller.m
 uint32_t s2a_ios_ble_raw_buttons(int *ready);      // controller.m：NS2 Pro 最近一笔原始按键，ready = 连着
 uint32_t s2a_ios_ble_p2_raw_buttons(int *ready);   // controller.m：拆开的 Joy-Con 2 第 2 只
+NSString *s2a_ios_ble_slot_name(int idx);          // controller.m：手柄名（含左 / 右只 / Pro）
 void s2a_ios_pad_order_changed(void);              // controller.m：表写好 / 删掉后重排
 
 enum { kAssignMax = 4 };
@@ -24,8 +25,9 @@ enum { kAssignMax = 4 };
 @end
 
 @implementation S2APlayerAssignController {
-    NSMutableArray<NSDictionary *> *_order;     // 登记顺序（顺序表 entry）
-    NSMutableArray<NSString *> *_labels;        // 每位显示的手柄名
+    NSMutableArray *_slotEntries;               // 4 个槽位：NSNull.null 表示空，NSDictionary 表示顺序表 entry
+    NSMutableArray<NSString *> *_slotLabels;    // 4 个槽位显示的手柄名
+    NSInteger _selectedSlot;                    // 当前选中等待按键绑定的玩家槽位（0..3）
     NSMutableDictionary<NSString *, NSNumber *> *_held;   // 上一轮哪些手柄有键按着（只认「按下」那一下）
     NSTimer *_timer;
 }
@@ -45,14 +47,14 @@ enum { kAssignMax = 4 };
                          @"label": label, @"pressed": @(pressed)}];
     }
     int ready = 0; uint32_t raw = s2a_ios_ble_raw_buttons(&ready);
-    if (ready) [out addObject:@{@"key": @"ns2|0", @"entry": @{@"type": @"ns2", @"player": @0}, @"label": S2AL(@"assign.ns2pro"), @"pressed": @(raw != 0)}];
+    if (ready) [out addObject:@{@"key": @"ns2|0", @"entry": @{@"type": @"ns2", @"player": @0}, @"label": s2a_ios_ble_slot_name(0), @"pressed": @(raw != 0)}];
     int ready2 = 0; uint32_t raw2 = s2a_ios_ble_p2_raw_buttons(&ready2);
-    if (ready2) [out addObject:@{@"key": @"ns2|1", @"entry": @{@"type": @"ns2", @"player": @1}, @"label": @"Joy-Con 2 (2)", @"pressed": @(raw2 != 0)}];
+    if (ready2) [out addObject:@{@"key": @"ns2|1", @"entry": @{@"type": @"ns2", @"player": @1}, @"label": s2a_ios_ble_slot_name(1), @"pressed": @(raw2 != 0)}];
     return out;
 }
 
-- (BOOL)registered:(NSDictionary *)entry {
-    for (NSDictionary *e in _order) if ([e isEqual:entry]) return YES;
+- (BOOL)containsEntry:(NSArray *)list entry:(NSDictionary *)entry {
+    for (id e in list) if ([e isKindOfClass:NSDictionary.class] && [e isEqual:entry]) return YES;
     return NO;
 }
 
@@ -60,8 +62,22 @@ enum { kAssignMax = 4 };
     for (NSDictionary *d in [self online]) {
         BOOL now = [d[@"pressed"] boolValue], was = [_held[d[@"key"]] boolValue];
         _held[d[@"key"]] = @(now);
-        if (!now || was || _order.count >= kAssignMax || [self registered:d[@"entry"]]) continue;
-        [_order addObject:d[@"entry"]]; [_labels addObject:d[@"label"]];
+        if (!now || was) continue;
+        if (_selectedSlot < 0 || _selectedSlot >= kAssignMax) continue;
+        NSDictionary *entry = d[@"entry"];
+        for (NSInteger j = 0; j < kAssignMax; j++) {
+            id existing = _slotEntries[j];
+            if ([existing isKindOfClass:NSDictionary.class] && [existing isEqual:entry]) {
+                _slotEntries[j] = NSNull.null;
+                _slotLabels[j] = @"";
+            }
+        }
+        _slotEntries[_selectedSlot] = entry;
+        _slotLabels[_selectedSlot] = d[@"label"];
+        for (NSInteger step = 1; step <= kAssignMax; step++) {
+            NSInteger next = (_selectedSlot + step) % kAssignMax;
+            if (_slotEntries[next] == NSNull.null) { _selectedSlot = next; break; }
+        }
         [self.tableView reloadData];
     }
 }
@@ -69,7 +85,11 @@ enum { kAssignMax = 4 };
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = S2AL(@"assign.title");
-    _order = [NSMutableArray array]; _labels = [NSMutableArray array]; _held = [NSMutableDictionary dictionary];
+    _slotEntries = [NSMutableArray array];
+    _slotLabels = [NSMutableArray array];
+    for (NSInteger i = 0; i < kAssignMax; i++) { [_slotEntries addObject:NSNull.null]; [_slotLabels addObject:@""]; }
+    _selectedSlot = 0;
+    _held = [NSMutableDictionary dictionary];
     for (NSDictionary *d in [self online]) _held[d[@"key"]] = d[@"pressed"];   // 打开时已按着的键不算登记
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel target:self action:@selector(cancel)];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(done)];
@@ -86,13 +106,20 @@ enum { kAssignMax = 4 };
 - (void)cancel { [self finish]; }
 
 - (void)done {
-    if (!_order.count) { [self finish]; return; }   // 一位都没登记：不写，照旧
+    NSInteger last = -1;
+    for (NSInteger i = 0; i < kAssignMax; i++) if (_slotEntries[i] != NSNull.null) last = i;
+    if (last < 0) { [self finish]; return; }   // 一位都没登记：不写，照旧
+    NSMutableArray *order = [NSMutableArray array];
+    for (NSInteger i = 0; i <= last; i++) {
+        id e = _slotEntries[i];
+        [order addObject:e == NSNull.null ? @{@"type": @"empty"} : e];
+    }
     NSString *path = s2a_ios_pad_order_path();
     NSDictionary *old = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:path] ?: [NSData data] options:0 error:nil];
     long generation = [old isKindOfClass:NSDictionary.class] && [old[@"generation"] respondsToSelector:@selector(longValue)] ? [old[@"generation"] longValue] : 0;
     NSMutableArray *dropped = [NSMutableArray array];
-    for (NSDictionary *d in [self online]) if (![self registered:d[@"entry"]]) [dropped addObject:d[@"entry"]];
-    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"generation": @(generation + 1), @"order": _order, @"dropped": dropped} options:0 error:nil];
+    for (NSDictionary *d in [self online]) if (![self containsEntry:order entry:d[@"entry"]]) [dropped addObject:d[@"entry"]];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"generation": @(generation + 1), @"order": order, @"dropped": dropped} options:0 error:nil];
     [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
     if (![data writeToFile:path atomically:YES]) {
         UIAlertController *a = [UIAlertController alertControllerWithTitle:S2AL(@"assign.saveFailed") message:nil preferredStyle:UIAlertControllerStyleAlert];
@@ -100,12 +127,16 @@ enum { kAssignMax = 4 };
         [self presentViewController:a animated:YES completion:nil];
         return;
     }
-    NSLog(@"[S2A] 分配玩家：登记 %lu 位，没分配 %lu 只，第 %ld 次", (unsigned long)_order.count, (unsigned long)dropped.count, generation + 1);
+    NSLog(@"[S2A] 分配玩家：登记至 P%ld，没分配 %lu 只，第 %ld 次", (long)last + 1, (unsigned long)dropped.count, generation + 1);
     s2a_ios_pad_order_changed();
     [self finish];
 }
 
-- (void)restart { [_order removeAllObjects]; [_labels removeAllObjects]; [self.tableView reloadData]; }
+- (void)restart {
+    for (NSInteger i = 0; i < kAssignMax; i++) { _slotEntries[i] = NSNull.null; _slotLabels[i] = @""; }
+    _selectedSlot = 0;
+    [self.tableView reloadData];
+}
 
 - (void)automatic {
     [NSFileManager.defaultManager removeItemAtPath:s2a_ios_pad_order_path() error:nil];
@@ -115,15 +146,29 @@ enum { kAssignMax = 4 };
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? kAssignMax : 2; }
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section { return section == 0 ? S2AL(@"assign.hint") : nil; }
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    return section == 0 ? @"先点选要设置的「玩家 1–4」，再按对应手柄任意键即可绑定；最后点右上角「完成」生效。" : nil;
+}
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
     if (indexPath.section == 0) {
         NSInteger i = indexPath.row;
-        cell.textLabel.text = [NSString stringWithFormat:@"P%ld", (long)i + 1];
-        cell.detailTextLabel.text = i < (NSInteger)_labels.count ? _labels[i] : i == (NSInteger)_labels.count ? S2AL(@"assign.waiting") : nil;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        BOOL selected = (i == _selectedSlot);
+        NSString *lbl = _slotLabels[i];
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        if (selected) {
+            cell.textLabel.text = [NSString stringWithFormat:@"▶ 玩家 %ld", (long)i + 1];
+            cell.textLabel.textColor = self.view.tintColor;
+            cell.textLabel.font = [UIFont boldSystemFontOfSize:17];
+            cell.detailTextLabel.text = lbl.length ? [NSString stringWithFormat:@"%@（按键可重绑）", lbl] : @"请按手柄任意键…";
+            cell.detailTextLabel.textColor = self.view.tintColor;
+            cell.accessoryType = UITableViewCellAccessoryCheckmark;
+        } else {
+            cell.textLabel.text = [NSString stringWithFormat:@"玩家 %ld", (long)i + 1];
+            cell.detailTextLabel.text = lbl.length ? lbl : @"未分配（轻点选择）";
+            cell.accessoryType = UITableViewCellAccessoryNone;
+        }
     } else {
         cell.textLabel.text = indexPath.row == 0 ? S2AL(@"assign.restart") : S2AL(@"assign.automatic");
         cell.textLabel.textColor = self.view.tintColor;
@@ -133,18 +178,23 @@ enum { kAssignMax = 4 };
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section != 1) return;
+    if (indexPath.section == 0) {
+        _selectedSlot = indexPath.row;
+        [self.tableView reloadData];
+        return;
+    }
     if (indexPath.row == 0) [self restart]; else [self automatic];
 }
 @end
 
-// 齿轮菜单入口（vpad.m）：连着两只以上手柄，或已经分配过，才列
+// 齿轮菜单入口（vpad.m）：连着两只以上手柄、拆开双人模式、或已经分配过，才列
 BOOL s2a_ios_player_assign_wanted(void) {
     int pads = 0, ready = 0, ready2 = 0;
     for (GCController *c in GCController.controllers) if (c.extendedGamepad || s2a_pad_single_joycon(c.productCategory, NO)) pads++;
     s2a_ios_ble_raw_buttons(&ready);
     s2a_ios_ble_p2_raw_buttons(&ready2);
-    return pads + ready + ready2 >= 2 || [NSFileManager.defaultManager fileExistsAtPath:s2a_ios_pad_order_path()];
+    BOOL splitMode = [[NSUserDefaults.standardUserDefaults stringForKey:@"S2ANS2Mode"] isEqualToString:@"split"];
+    return pads + ready + ready2 >= 2 || splitMode || [NSFileManager.defaultManager fileExistsAtPath:s2a_ios_pad_order_path()];
 }
 
 UIViewController *s2a_ios_player_assign(void (^closed)(void)) {

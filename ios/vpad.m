@@ -758,12 +758,25 @@ static NSString *vp_running_gid(void) { const char *g = getenv("S2A_LAUNCH_GAME_
     }
     // 手柄与体感（controller.m / phone_motion.m 监听偏好变化，改完即生效）
     VPFlag gyro = ^BOOL{ id o = [d objectForKey:@"S2APhoneGyro"]; return o ? [o boolValue] : YES; };
+    NSString * (^ns2Mode)(void) = ^NSString *{
+        NSString *m = [d stringForKey:@"S2ANS2Mode"];
+        if ([m isEqualToString:@"pro"] || [m isEqualToString:@"split"] || [m isEqualToString:@"pair"]) return m;
+        return [d boolForKey:@"S2ANS2JoyConSplit"] ? @"split" : @"pair";
+    };
     [items addObject:vp_sub(S2AL(@"vpad.menu.pad"), @"scope", @[
-        [self live:@"vp.pad.ns2pro" title:S2AL(@"vpad.menu.ns2pro") note:nil on:^BOOL{ return [d boolForKey:@"S2ANS2ProAdapterEnabled"]; } disabled:nil
+        [self live:@"vp.pad.ns2pro" title:@"连接 Joy-Con 2" note:nil on:^BOOL{ return [d boolForKey:@"S2ANS2ProAdapterEnabled"]; } disabled:nil
                run:^{ [d setBool:![d boolForKey:@"S2ANS2ProAdapterEnabled"] forKey:@"S2ANS2ProAdapterEnabled"]; }],
-        [self live:@"vp.pad.ns2split" title:@"Joy-Con 2 拆成两个手柄" note:@"开 = 两只各一位玩家（也可按 SL+SR）；关 = 拼成一对双摇杆 + 左右双体感"
-               on:^BOOL{ return [d boolForKey:@"S2ANS2JoyConSplit"]; } disabled:nil
-               run:^{ [d setBool:![d boolForKey:@"S2ANS2JoyConSplit"] forKey:@"S2ANS2JoyConSplit"]; }],
+        vp_inline(@[
+            [self live:@"vp.pad.ns2mode.pro" title:@"Switch 2 Pro（大手柄模式）" note:@"任天堂 Pro 大手柄模式（单玩家）"
+                   on:^BOOL{ return [ns2Mode() isEqualToString:@"pro"]; } disabled:nil
+                  run:^{ [d setObject:@"pro" forKey:@"S2ANS2Mode"]; [d setBool:NO forKey:@"S2ANS2JoyConSplit"]; }],
+            [self live:@"vp.pad.ns2mode.split" title:@"Joy-Con 2 左右双玩家" note:@"左右两只拆成 P1 / P2 两位玩家"
+                   on:^BOOL{ return [ns2Mode() isEqualToString:@"split"]; } disabled:nil
+                  run:^{ [d setObject:@"split" forKey:@"S2ANS2Mode"]; [d setBool:YES forKey:@"S2ANS2JoyConSplit"]; }],
+            [self live:@"vp.pad.ns2mode.pair" title:@"双手 Joy-Con 2 单玩家" note:@"左右拼成一对双摇杆 + 独立双体感"
+                   on:^BOOL{ return [ns2Mode() isEqualToString:@"pair"]; } disabled:nil
+                  run:^{ [d setObject:@"pair" forKey:@"S2ANS2Mode"]; [d setBool:NO forKey:@"S2ANS2JoyConSplit"]; }]
+        ]),
         // 说明一句第三方手柄（八位堂、盖世小鸡等 Xbox 外形）切到 Switch 模式才有体感（11-16，手柄左右马达 + 第三方体感同版）
         [self live:@"vp.pad.gyro" title:S2AL(@"vpad.menu.gyro") note:S2AL(@"vpad.menu.gyro.note") on:gyro disabled:nil run:^{ [d setBool:!gyro() forKey:@"S2APhoneGyro"]; }],
         // 手柄按键布局（定义表 game_settings.v1.json 的 padFace，所有游戏共用）：controller.m 监听偏好变化转给 pad.c，下一次按键即按新布局；

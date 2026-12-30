@@ -176,6 +176,7 @@ typedef void (*ns2_player_state_callback)(int player, ns2_kind kind, const ns2_s
 void ns2_set_player_callback(ns2_player_state_callback callback);
 // 两只 Joy-Con 怎么用的面板设定：0 = 拼成一对、1 位玩家（缺省）；1 = 各一位玩家。拼着时同按一只的 SL + SR 也会拆开，一对拆散后回到这个设定
 void ns2_set_joycon_split(int split);
+void ns2_set_auto_split(int enabled);
 int ns2_get_joycon_split(void);   // 现在是不是两只各一位玩家
 // 分配玩家（#520 E）：开着时每条链路的登记手势一变就回调（link 是链路槽 0 / 1、identifier 是 CoreBluetooth 设备 id），
 //   拼着时 SL + SR 不再自动拆（完成时调用方照分配 ns2_set_joycon_split / ns2_set_player_order / ns2_disconnect_device）

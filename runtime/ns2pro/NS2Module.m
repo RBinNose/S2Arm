@@ -31,6 +31,7 @@ const ns2_api *ns2_module_api(void) {
         .get_partner_motion = ns2_get_partner_motion,
         .set_joycon_raw = ns2_set_joycon_raw,
         .joycon_raw_to_sideways = ns2_joycon_raw_to_sideways,
+        .set_auto_split = ns2_set_auto_split,
     };
     return &api;
 }
