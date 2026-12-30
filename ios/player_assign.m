@@ -14,6 +14,7 @@
 
 NSString *s2a_ios_pad_order_path(void);           // controller.m
 uint32_t s2a_ios_ble_raw_buttons(int *ready);      // controller.m：NS2 Pro 最近一笔原始按键，ready = 连着
+uint32_t s2a_ios_ble_p2_raw_buttons(int *ready);   // controller.m：拆开的 Joy-Con 2 第 2 只
 void s2a_ios_pad_order_changed(void);              // controller.m：表写好 / 删掉后重排
 
 enum { kAssignMax = 4 };
@@ -45,6 +46,8 @@ enum { kAssignMax = 4 };
     }
     int ready = 0; uint32_t raw = s2a_ios_ble_raw_buttons(&ready);
     if (ready) [out addObject:@{@"key": @"ns2|0", @"entry": @{@"type": @"ns2", @"player": @0}, @"label": S2AL(@"assign.ns2pro"), @"pressed": @(raw != 0)}];
+    int ready2 = 0; uint32_t raw2 = s2a_ios_ble_p2_raw_buttons(&ready2);
+    if (ready2) [out addObject:@{@"key": @"ns2|1", @"entry": @{@"type": @"ns2", @"player": @1}, @"label": @"Joy-Con 2 (2)", @"pressed": @(raw2 != 0)}];
     return out;
 }
 
@@ -137,10 +140,11 @@ enum { kAssignMax = 4 };
 
 // 齿轮菜单入口（vpad.m）：连着两只以上手柄，或已经分配过，才列
 BOOL s2a_ios_player_assign_wanted(void) {
-    int pads = 0, ready = 0;
+    int pads = 0, ready = 0, ready2 = 0;
     for (GCController *c in GCController.controllers) if (c.extendedGamepad || s2a_pad_single_joycon(c.productCategory, NO)) pads++;
     s2a_ios_ble_raw_buttons(&ready);
-    return pads + ready >= 2 || [NSFileManager.defaultManager fileExistsAtPath:s2a_ios_pad_order_path()];
+    s2a_ios_ble_p2_raw_buttons(&ready2);
+    return pads + ready + ready2 >= 2 || [NSFileManager.defaultManager fileExistsAtPath:s2a_ios_pad_order_path()];
 }
 
 UIViewController *s2a_ios_player_assign(void (^closed)(void)) {

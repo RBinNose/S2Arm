@@ -51,7 +51,14 @@ static _Atomic int g_ble_ready;
 //   1–3 = 玩家 2–4 写槽原子量。改它持 g_feedback_mu（与 ble_input 同锁），读可不持
 static _Atomic int g_ble_slot = -1;
 static const char g_ble_slot_tag;   // NS2 Pro 在 s2a_slot_plan 里的身份（系统手柄用 GCController 指针）
-static inline int ble_is_p1(void) { return atomic_load(&g_ble_ready) && atomic_load(&g_ble_slot) == 0; }
+static _Atomic int g_ble_p2_slot = -1;
+static _Atomic int g_ble_p2_ready;
+static _Atomic int g_ble_p2_kind;
+static const char g_ble_p2_slot_tag;   // Joy-Con 2 拆开后玩家 2 在 s2a_slot_plan 里的身份
+static inline int ble_is_p1(void) {
+    return (atomic_load(&g_ble_ready) && atomic_load(&g_ble_slot) == 0) ||
+           (atomic_load(&g_ble_p2_ready) && atomic_load(&g_ble_p2_slot) == 0);
+}
 static _Atomic int g_ble_foreground;
 static _Atomic int g_motion_requested;
 static _Atomic int g_phone_motion_wanted;   // 游戏要六轴（不论有没有外接手柄）
@@ -581,7 +588,7 @@ static void pad_set_handler(GCController *c, void (^h)(GCController *)) {
 static void ble_slot_set_locked(int slot) {
     int old = atomic_exchange(&g_ble_slot, slot);
     if (old == slot) return;
-    if (old == 0) s2a_pad_update(S2A_PAD_BLE, 0, 0, NULL);
+    if (old == 0 && atomic_load(&g_ble_p2_slot) != 0) s2a_pad_update(S2A_PAD_BLE, 0, 0, NULL);
     else if (old > 0) { for (int i = 0; i < 4; i++) atomic_store(&g_slot_sticks[old][i], 0); atomic_store(&g_slot_buttons[old], 0); }
     if (slot == 0) {
         int32_t axes[4] = {0}; s2a_pad_update(S2A_PAD_BLE, 1, 0, axes);
@@ -589,6 +596,18 @@ static void ble_slot_set_locked(int slot) {
     }
     if (slot >= 0) LOG("NS2 Pro：占玩家 %d", slot + 1);
     else if (old >= 0) LOG("NS2 Pro：让出玩家 %d", old + 1);
+}
+static void ble_p2_slot_set_locked(int slot) {
+    int old = atomic_exchange(&g_ble_p2_slot, slot);
+    if (old == slot) return;
+    if (old == 0 && atomic_load(&g_ble_slot) != 0) s2a_pad_update(S2A_PAD_BLE, 0, 0, NULL);
+    else if (old > 0) { for (int i = 0; i < 4; i++) atomic_store(&g_slot_sticks[old][i], 0); atomic_store(&g_slot_buttons[old], 0); }
+    if (slot == 0) {
+        int32_t axes[4] = {0}; s2a_pad_update(S2A_PAD_BLE, 1, 0, axes);
+        atomic_store(&g_ble_p1_buttons, 0); for (int i = 0; i < 4; i++) atomic_store(&g_ble_p1_axes[i], 0);
+    }
+    if (slot >= 0) LOG("Joy-Con 2（拆开第 2 只）：占玩家 %d", slot + 1);
+    else if (old >= 0) LOG("Joy-Con 2（拆开第 2 只）：让出玩家 %d", old + 1);
 }
 // BLE 队列已缓存样本；新运动通知唤醒同一 HID 线程，不另建采样线程。
 static void ble_motion(const ns2_motion *motion, void *context) {
@@ -606,7 +625,42 @@ static void ble_p1_publish(uint32_t raw, const int32_t raw_axes[4]) {
     s2a_pad_update(S2A_PAD_BLE, 1, buttons, axes);
 }
 static _Atomic uint32_t g_ble_raw_buttons;   // NS2 Pro 最近一笔原始按键：游戏内「分配玩家」认「在它上面按了一下」（player_assign.m）
+static _Atomic uint32_t g_ble_p2_raw_buttons;
 uint32_t s2a_ios_ble_raw_buttons(int *ready) { *ready = atomic_load(&g_ble_ready) && atomic_load(&g_adapter_enabled); return *ready ? atomic_load(&g_ble_raw_buttons) : 0; }
+uint32_t s2a_ios_ble_p2_raw_buttons(int *ready) { *ready = atomic_load(&g_ble_p2_ready) && atomic_load(&g_adapter_enabled); return *ready ? atomic_load(&g_ble_p2_raw_buttons) : 0; }
+static void ble_p2_input(int player, ns2_kind kind, const ns2_state *state, void *context) {
+    if (player != 1) return;
+    uint64_t session = (uintptr_t)context;
+    BOOL replan = NO;
+    pthread_mutex_lock(&g_feedback_mu);
+    if (atomic_load(&g_adapter_enabled) && session == atomic_load(&g_session) && atomic_load(&g_ble_ready)) {
+        if (state) {
+            atomic_store(&g_ble_p2_raw_buttons, (uint32_t)state->buttons);
+            int wasReady = atomic_exchange(&g_ble_p2_ready, 1);
+            int wasKind = atomic_exchange(&g_ble_p2_kind, (int)kind);
+            if (!wasReady || wasKind != (int)kind) replan = YES;
+            int32_t axes[4] = { state->lx, state->ly, state->rx, state->ry };
+            int slot = atomic_load(&g_ble_p2_slot);
+            if (slot == 0) ble_p1_publish((uint32_t)state->buttons, axes);
+            else if (slot > 0 && atomic_load(&g_slots_active)) {
+                for (int i = 0; i < 4; i++) atomic_store(&g_slot_sticks[slot][i], axes[i]);
+                atomic_store(&g_slot_buttons[slot], (uint32_t)state->buttons & S2A_PAD_KEYS);
+            }
+        } else {
+            atomic_store(&g_ble_p2_raw_buttons, 0);
+            atomic_store(&g_ble_p2_kind, NS2_KIND_NONE);
+            if (atomic_exchange(&g_ble_p2_ready, 0)) { ble_p2_slot_set_locked(-1); replan = YES; }
+        }
+    }
+    pthread_mutex_unlock(&g_feedback_mu);
+    if (replan) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (session != atomic_load(&g_session)) return;
+            [g_controller selectSystem];
+        });
+    }
+    pad_selection_check();
+}
 static void ble_input(const ns2_state *state, void *context) {
     atomic_store(&g_ble_raw_buttons, (uint32_t)state->buttons);
     pthread_mutex_lock(&g_feedback_mu);
@@ -630,11 +684,17 @@ static void ble_status(ns2_status status, const char *message, void *context) {
     BOOL was = atomic_load(&g_ble_ready);
     if (ready && !was) atomic_fetch_add(&g_feedback_session, 1);
     atomic_store(&g_ble_ready, ready);
-    if (!ready) ble_slot_set_locked(-1);   // 就绪时不直接当玩家 1：等 selectSystem 分槽（#1428）
+    if (!ready) {
+        ble_slot_set_locked(-1);   // 就绪时不直接当玩家 1：等 selectSystem 分槽（#1428）
+        atomic_store(&g_ble_p2_ready, 0);
+        atomic_store(&g_ble_p2_kind, NS2_KIND_NONE);
+        atomic_store(&g_ble_p2_raw_buttons, 0);
+        ble_p2_slot_set_locked(-1);
+    }
     pthread_mutex_unlock(&g_feedback_mu);
     pad_selection_check();
     NSString *text = [NSString stringWithUTF8String:message ?: ""];
-    BOOL replan = ready != was;
+    BOOL replan = ready != was || status == NS2_STATUS_READY;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (session != atomic_load(&g_session)) return;
         if (replan) [g_controller selectSystem];
@@ -746,6 +806,10 @@ static void pad_face_sync(void) {
         phone_refresh_availability();
         BOOL previous = self->_adapterEnabled;
         [self reloadAdapterPreference];
+        if (self->_adapterEnabled) {
+            const ns2_api *api = atomic_load(&g_ns2);
+            if (api) api->set_joycon_split([NSUserDefaults.standardUserDefaults boolForKey:@"S2ANS2JoyConSplit"] ? 1 : 0);
+        }
         if (previous == self->_adapterEnabled) return;
         if (self->_adapterEnabled) [self reloadRecord];
         [self selectSystem];
@@ -852,7 +916,7 @@ static void pad_face_sync(void) {
 }
 // 槽 1–3 采一次写进原子量（空槽 / 后台写零）。只在 inputQueue 上跑
 - (void)publishSlot:(int)slot {
-    if (_slotId[slot] == &g_ble_slot_tag) return;   // NS2 Pro 的槽：ble_input 直接写（#1428）
+    if (_slotId[slot] == &g_ble_slot_tag || _slotId[slot] == &g_ble_p2_slot_tag) return;   // NS2 Pro / 拆开的 Joy-Con 2 槽：BLE 回调直接写（#1428）
     uint32_t buttons = 0; int32_t axes[4] = {0};
     GCController *pad = pad_usable(_slotOwner[slot]) ? _slotOwner[slot] : nil;
     if (pad && atomic_load(&g_slots_active)) { sample_pad(pad, &buttons, axes); slot_single_physical(slot, &buttons, axes); buttons &= S2A_PAD_KEYS; }   // Home 扩展位只给玩家 1 开菜单用；单只的 SL / SR 在 24–27 位（#2244）
@@ -880,15 +944,16 @@ static void pad_face_sync(void) {
     }
     // NS2 Pro（BLE）连着也参加分槽，和系统手柄一视同仁：先连先占、还在线留原槽、断开留空（#1428；原先只分系统手柄，NS2 Pro 被挤出）
     if (atomic_load(&g_ble_ready) && n < 9) { ids[n] = &g_ble_slot_tag; ctrls[n] = nil; n++; }
+    if (atomic_load(&g_ble_p2_ready) && n < 9) { ids[n] = &g_ble_p2_slot_tag; ctrls[n] = nil; n++; }
     // 分配玩家：照顺序表排（同 Mac，排位规则共用 pad.c s2a_pad_order_arrange）；没分配的不进槽位；登记过的钉在自己那格（s2a_slot_pin）。
-    //   iOS 上键盘只并进玩家 1，表里的 keyboard 不占槽；NS2 Pro 按通道玩家 0 认
+    //   iOS 上键盘只并进玩家 1，表里的 keyboard 不占槽；NS2 Pro 按通道玩家 0 认，拆开的 Joy-Con 2 第 2 只按玩家 1 认
     if (pad_order_refresh()) for (int i = 0; i < S2A_IOS_MAX_PADS; i++) _slotId[i] = NULL;
     int rank[9];
     for (int j = 0; j < n; j++) rank[j] = S2A_PAD_ORDER_UNLISTED;
     if (g_order_loaded) {
         int ns2[9], keep[9], kept_rank[9]; const char *group[9];
         for (int j = 0; j < n; j++) {
-            ns2[j] = ids[j] == &g_ble_slot_tag ? 0 : -1;
+            ns2[j] = ids[j] == &g_ble_slot_tag ? 0 : ids[j] == &g_ble_p2_slot_tag ? 1 : -1;
             group[j] = ctrls[j] ? (ctrls[j].vendorName ?: ctrls[j].productCategory).UTF8String : NULL;
         }
         int m = s2a_pad_order_arrange(&g_order, n, ns2, group, NULL, keep, kept_rank);
@@ -913,15 +978,26 @@ static void pad_face_sync(void) {
             int seen = 0; for (int k = 0; k < _slotArrivedN; k++) if (_slotArrived[k] == ids[j]) seen = 1;
             if (!seen) _slotArrived[_slotArrivedN++] = ids[j];
         }
-    int ble_slot = -1;
-    for (int j = 0; j < n; j++) if (ids[j] == &g_ble_slot_tag) ble_slot = slot_of[j];
+    int ble_slot = -1, ble_p2_slot = -1;
+    for (int j = 0; j < n; j++) {
+        if (ids[j] == &g_ble_slot_tag) ble_slot = slot_of[j];
+        else if (ids[j] == &g_ble_p2_slot_tag) ble_p2_slot = slot_of[j];
+    }
     GCController *old[S2A_IOS_MAX_PADS];
     for (int i = 0; i < S2A_IOS_MAX_PADS; i++) { old[i] = _slotOwner[i]; _slotId[i] = NULL; _slotOwner[i] = nil; }
     for (int j = 0; j < n; j++) if (slot_of[j] >= 0) { _slotId[slot_of[j]] = ids[j]; _slotOwner[slot_of[j]] = ctrls[j]; }
-    for (int i = 0; i < S2A_IOS_MAX_PADS; i++) {   // 每格实体样式（#2244）：单只左 8 / 右 16，别的 0（一对 / Pro / NS2 Pro 照服务层原来的配法，不在这里改）
+    const ns2_api *ns2Api = atomic_load(&g_ns2);
+    ns2_kind bleKind = (ns2Api && atomic_load(&g_ble_ready)) ? ns2Api->get_output_kind() : NS2_KIND_NONE;
+    ns2_kind bleP2Kind = atomic_load(&g_ble_p2_ready) ? (ns2_kind)atomic_load(&g_ble_p2_kind) : NS2_KIND_NONE;
+    for (int i = 0; i < S2A_IOS_MAX_PADS; i++) {   // 每格实体样式（#2244 + Joy-Con 2）：双 Joy-Con = 4、单只左 = 8、单只右 = 16
         GCController *c = _slotOwner[i]; int phys = c ? s2a_pad_slot_phys(c.productCategory, c.extendedGamepad != nil) : 0;
+        if (!c && _slotId[i] == &g_ble_slot_tag) {
+            phys = bleKind == NS2_KIND_JOYCON_PAIR ? (1 << 2) : bleKind == NS2_KIND_JOYCON_L ? (1 << 3) : bleKind == NS2_KIND_JOYCON_R ? (1 << 4) : 0;
+        } else if (!c && _slotId[i] == &g_ble_p2_slot_tag) {
+            phys = bleP2Kind == NS2_KIND_JOYCON_L ? (1 << 3) : bleP2Kind == NS2_KIND_JOYCON_R ? (1 << 4) : 0;
+        }
         if (atomic_exchange(&g_slot_phys[i], phys) != phys && phys)
-            LOG("系统手柄：玩家 %d 是%s，游戏收%s样式时报这%s", i + 1, phys == 1 << 3 ? "单只 Joy-Con（左）" : phys == 1 << 4 ? "单只 Joy-Con（右）" : "合起来的一对 Joy-Con",
+            LOG("手柄样式：玩家 %d 是%s，游戏收%s样式时报这%s", i + 1, phys == 1 << 3 ? "单只 Joy-Con（左）" : phys == 1 << 4 ? "单只 Joy-Con（右）" : "合起来的一对 Joy-Con",
                 phys == 1 << 2 ? "双 Joy-Con " : "单只", phys == 1 << 2 ? "一对" : "一侧");
     }
     // 系统玩家号（#2142）：分到槽的手柄按槽号设 playerIndex（玩家灯固定亮第 N 颗），没分到的清掉。一般 iOS 游戏都会设；有的兼容 Pro 手柄
@@ -933,6 +1009,7 @@ static void pad_face_sync(void) {
     }
     pthread_mutex_lock(&g_feedback_mu);
     if (atomic_load(&g_ble_ready)) ble_slot_set_locked(ble_slot);   // 掉线由 ble_status 自己让槽；这里只在还连着时换槽
+    if (atomic_load(&g_ble_p2_ready)) ble_p2_slot_set_locked(ble_p2_slot);
     pthread_mutex_unlock(&g_feedback_mu);
     __weak S2AController *weakSelf = self;
     for (int i = 1; i < S2A_IOS_MAX_PADS; i++) {
@@ -1096,7 +1173,9 @@ static void log_controllers(int why) {   // why：0 启动时、1 连接通知�
     if (!_bleStarted) return;
     pthread_mutex_lock(&g_feedback_mu);
     atomic_fetch_add(&g_session, 1); atomic_store(&g_ble_ready, 0);
+    atomic_store(&g_ble_p2_ready, 0); atomic_store(&g_ble_p2_kind, NS2_KIND_NONE); atomic_store(&g_ble_p2_raw_buttons, 0);
     ble_slot_set_locked(-1);   // 让出槽（玩家 1 交回 pad.c、玩家 2–4 槽清零）；空出的槽留给下一只，下次分槽生效
+    ble_p2_slot_set_locked(-1);
     pthread_mutex_unlock(&g_feedback_mu);
     atomic_load(&g_ns2)->shutdown(reason, 0); // 不在主线程等待电机或连接完成。
     s2a_pad_wake();
@@ -1112,6 +1191,8 @@ static void log_controllers(int why) {   // why：0 启动时、1 连接通知�
     pthread_mutex_lock(&g_feedback_mu);
     uint64_t session = atomic_fetch_add(&g_session, 1) + 1;
     pthread_mutex_unlock(&g_feedback_mu);
+    api->set_player_callback(ble_p2_input);
+    api->set_joycon_split([NSUserDefaults.standardUserDefaults boolForKey:@"S2ANS2JoyConSplit"] ? 1 : 0);
     _bleStarted = api->start_with_motion(ble_input, ble_status, ble_motion, (void *)(uintptr_t)session) != 0;
     if (_bleStarted) {
         pthread_mutex_lock(&g_motion_mu);
@@ -1409,15 +1490,29 @@ int s2a_ios_ble_slot_rumble(int slot, const s2a_pad_vibration raw[2]) {
     pthread_mutex_unlock(&g_feedback_mu);
     return mine;
 }
-int s2a_ios_ble_slot_motion(int slot, s2a_pad_motion *out) {
-    ns2_motion m = {0};
+int s2a_ios_ble_slot_motion(int slot, s2a_pad_motion out[2]) {
+    if (!out || slot <= 0) return 0;
+    ns2_motion m = {0}, ml = {0};
+    int count = 0;
     pthread_mutex_lock(&g_motion_mu);
-    int mine = slot > 0 && atomic_load(&g_adapter_enabled) && atomic_load(&g_ble_ready) && atomic_load(&g_ble_slot) == slot && atomic_load(&g_motion_requested);
-    if (mine) atomic_load(&g_ns2)->get_motion(&m);
+    const ns2_api *api = atomic_load(&g_ns2);
+    int enabled = api && atomic_load(&g_adapter_enabled) && atomic_load(&g_motion_requested);
+    if (enabled && atomic_load(&g_ble_ready) && atomic_load(&g_ble_slot) == slot) {
+        api->get_motion(&m);
+        if (!atomic_load(&g_ble_p2_ready) && api->get_output_kind() == NS2_KIND_JOYCON_PAIR) api->get_motion_left(&ml);
+    } else if (enabled && atomic_load(&g_ble_p2_ready) && atomic_load(&g_ble_p2_slot) == slot) {
+        api->get_partner_motion(&m);
+    }
     pthread_mutex_unlock(&g_motion_mu);
-    if (!mine || !m.known) return 0;
-    *out = (s2a_pad_motion){m.host_timestamp_us, m.acceleration_x, m.acceleration_y, m.acceleration_z, m.gyro_x, m.gyro_y, m.gyro_z};
-    return 1;
+    if (ml.known && m.known) {
+        out[0] = (s2a_pad_motion){ml.host_timestamp_us, ml.acceleration_x, ml.acceleration_y, ml.acceleration_z, ml.gyro_x, ml.gyro_y, ml.gyro_z};
+        out[1] = (s2a_pad_motion){m.host_timestamp_us, m.acceleration_x, m.acceleration_y, m.acceleration_z, m.gyro_x, m.gyro_y, m.gyro_z};
+        count = 2;
+    } else if (m.known) {
+        out[0] = (s2a_pad_motion){m.host_timestamp_us, m.acceleration_x, m.acceleration_y, m.acceleration_z, m.gyro_x, m.gyro_y, m.gyro_z};
+        count = 1;
+    }
+    return count;
 }
 void s2a_rumble_apply_settings(void) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
@@ -1599,7 +1694,11 @@ __attribute__((visibility("default"), used)) int s2a_pad_read_motion(s2a_pad_mot
 
     ns2_motion motion = {0};
     pthread_mutex_lock(&g_motion_mu);
-    if (atomic_load(&g_adapter_enabled) && ble_is_p1() && atomic_load(&g_motion_requested)) atomic_load(&g_ns2)->get_motion(&motion);   // NS2 Pro 是玩家 2–4 时它的六轴归那个槽（s2a_ios_ble_slot_motion）
+    const ns2_api *ns2Api = atomic_load(&g_ns2);
+    if (ns2Api && atomic_load(&g_adapter_enabled) && ble_is_p1() && atomic_load(&g_motion_requested)) {
+        if (atomic_load(&g_ble_p2_ready) && atomic_load(&g_ble_p2_slot) == 0) ns2Api->get_partner_motion(&motion);
+        else ns2Api->get_motion(&motion);
+    }
     pthread_mutex_unlock(&g_motion_mu);
     s2a_pad_motion slot[2] = {{0}};
     int gc_known = s2a_pad_read_motion_slot(0, slot);   // 玩家 1 这只手柄自己的 GCMotion（ios/slot_feedback.m），只算新鲜样本
@@ -1650,4 +1749,26 @@ __attribute__((visibility("default"), used)) int s2a_pad_read_motion(s2a_pad_mot
         return 1;
     }
     return 0;
+}
+// Joy-Con 2 左右拼成一对时，P1 向服务层提供左右两路独立六轴（out[0] = 左只，out[1] = 右只；ControllerFeedback 自动识别）
+__attribute__((visibility("default"), used)) int s2a_pad_read_motion_pair(s2a_pad_motion out[2]) {
+    if (!out) return 0;
+    out[0] = out[1] = (s2a_pad_motion){0};
+    s2a_pad_motion primary = {0};
+    if (!s2a_pad_read_motion(&primary)) return 0;
+    if (g_motion_src == S2A_MOTION_NS2 && atomic_load(&g_ble_ready) && atomic_load(&g_ble_slot) == 0 && !atomic_load(&g_ble_p2_ready)) {
+        ns2_motion left = {0};
+        pthread_mutex_lock(&g_motion_mu);
+        const ns2_api *api = atomic_load(&g_ns2);
+        if (api && atomic_load(&g_adapter_enabled) && atomic_load(&g_motion_requested) && api->get_output_kind() == NS2_KIND_JOYCON_PAIR)
+            api->get_motion_left(&left);
+        pthread_mutex_unlock(&g_motion_mu);
+        if (left.known) {
+            out[0] = (s2a_pad_motion){left.host_timestamp_us, left.acceleration_x, left.acceleration_y, left.acceleration_z, left.gyro_x, left.gyro_y, left.gyro_z};
+            out[1] = primary;
+            return 2;
+        }
+    }
+    out[0] = primary;
+    return 1;
 }

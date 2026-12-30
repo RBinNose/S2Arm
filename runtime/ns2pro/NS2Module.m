@@ -23,6 +23,12 @@ const ns2_api *ns2_module_api(void) {
         .stop_rumble = ns2_stop_rumble,
         .get_motion = ns2_get_motion,
         .authorization_denied = authorization_denied,
+        .set_player_callback = ns2_set_player_callback,
+        .set_joycon_split = ns2_set_joycon_split,
+        .get_joycon_split = ns2_get_joycon_split,
+        .get_output_kind = ns2_get_output_kind,
+        .get_motion_left = ns2_get_motion_left,
+        .get_partner_motion = ns2_get_partner_motion,
     };
     return &api;
 }

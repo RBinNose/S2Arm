@@ -14,7 +14,7 @@
 #include "phone_axes.h"
 #include "motion_pick.h"
 int s2a_ios_ble_slot_rumble(int slot, const s2a_pad_vibration raw[2]);   // controller.m：玩家 2–4 是 NS2 Pro 时由它出
-int s2a_ios_ble_slot_motion(int slot, s2a_pad_motion *out);
+int s2a_ios_ble_slot_motion(int slot, s2a_pad_motion out[2]);
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -227,7 +227,7 @@ __attribute__((visibility("default"), used)) int s2a_pad_read_motion_slot(int sl
     if (!out) return 0;
     out[0] = out[1] = (s2a_pad_motion){0};
     if (slot < 0 || slot >= SLOT_PADS || !atomic_load(&g_active)) return 0;
-    if (slot > 0 && s2a_ios_ble_slot_motion(slot, &out[0])) return 1;   // 这个槽是 NS2 Pro（controller.m，#1428）
+    if (slot > 0) { int bn = s2a_ios_ble_slot_motion(slot, out); if (bn) return bn; }   // 这个槽是 NS2 Pro / Joy-Con 2（controller.m，#1428）
     pthread_mutex_lock(&g_mu);
     // 按新鲜样本算「有」（motion_pick.c s2a_motion_fresh）：手柄出过一帧就停、或给了体感对象却从不出样本，过了 500 ms 就当没有，
     //   仲裁自动回到手机陀螺仪；旧帧不再喂给游戏

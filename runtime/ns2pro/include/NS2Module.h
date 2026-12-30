@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define NS2_MODULE_ABI_VERSION 1u
+#define NS2_MODULE_ABI_VERSION 2u
 
 typedef struct ns2_api {
     uint32_t abi_version;
@@ -24,6 +24,12 @@ typedef struct ns2_api {
     void (*stop_rumble)(void);
     void (*get_motion)(ns2_motion *);
     int (*authorization_denied)(void);
+    void (*set_player_callback)(ns2_player_state_callback);
+    void (*set_joycon_split)(int);
+    int (*get_joycon_split)(void);
+    ns2_kind (*get_output_kind)(void);
+    void (*get_motion_left)(ns2_motion *);
+    void (*get_partner_motion)(ns2_motion *);
 } ns2_api;
 
 // Load this symbol only after the app's explicit NS2 setting is enabled.
